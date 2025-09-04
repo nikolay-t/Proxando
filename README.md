@@ -15,7 +15,7 @@ I also want to take this opportunity to thank the entire community of pentesters
 
 
 
-If you want to clone it, pin me in the readme.md
+If you want to clone it, credit me in the readme.md.
 
 
 
@@ -75,6 +75,19 @@ The limitations are the same of the original one: this program works only on dyn
 
 I'm not planning to add support for those anytime soon, but I would love to in the future!<br>
 I'm just busy with other things at the moment. I believe the most viable way to intercept direct syscalls would be through ptrace(), but that would require a looooot of work - so stay tuned!<br>
+
+
+
+# DISCLAIMER
+This software is intended for legitimate use only, such as authorized penetration testing and/or nonprofit educational purposes. It should only be used on networks that you own or have explicit written permission from the owner to test.
+
+Misuse of this software for illegal activities, including unauthorized network intrusion, hacking, or any activity that violates applicable laws, is strictly prohibited. The author assumes no responsibility or liability for any damage, misuse, or legal consequences arising from the use of this software. By using airgeddon, you agree to indemnify and hold harmless the project contributors from any claims or legal action.
+
+It is the user's sole responsibility to ensure compliance with all applicable local, state, national, and international laws. If you are unsure about your legal rights to use this software, you should consult with an attorney before proceeding.
+
+This software is provided "as is", without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose, or non-infringement. In no event shall the author or copyright holder be liable for any claim, damages, or other liability, whether in an action of contract, tort, or otherwise, arising from, out of, or in connection with the software or the use or other dealings in the software.
+
+Use this software at your own risk.
 
 
 
