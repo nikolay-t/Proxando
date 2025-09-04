@@ -13,6 +13,12 @@ Over the years, I would not have been able to carry out several activities witho
 The code is certainly a mess BUT it gets the job done! <br>
 I also want to take this opportunity to thank the entire community of pentesters, red teamers, and hackers. Your studies, research, articles, posts, blogs, tools, and videos have helped me grow. This software is a tribute to all of you in the cybersecurity world, I hope you find it useful!:D<br>
 
+
+
+If you want to clone it, pin me in the readme.md
+
+
+
 # ENCHANTMENTS
 
 - UDP support by --udp flag ( both ipv4 - ipv6 )<br>
