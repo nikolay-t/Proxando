@@ -16,12 +16,15 @@ I also want to take this opportunity to thank the entire community of pentesters
 
 
 If you want to clone it, credit me in the readme.md.
+Originally cloned from https://github.com/NULLhere/Proxando.
 
+UDP is improved in this branch. See [UDP support](UDP.md) for more details.
+Tested with Firefox QUIC and Firefox Video conferencing.
 
 
 # ENCHANTMENTS
 
-- UDP support by --udp flag ( both ipv4 - ipv6 )<br>
+- UDP support by default (no --udp flag)<br>
 - SOCKS proxy selection by -id flag<br>
 <br>
 Feel free to share what others features may be useful!<br>

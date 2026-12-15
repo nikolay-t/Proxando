@@ -144,6 +144,8 @@ typedef struct {
     socklen_t udp_relay_len;        // Lunghezza dell'indirizzo del relay UDP
     struct sockaddr_storage target;  // Indirizzo di destinazione originale
     socklen_t target_len;            // Lunghezza dell'indirizzo di destinazione
+    char target_hostname[256];       // Remote DNS name when the target uses proxy_dns
+    size_t target_hostname_len;      // DNS name length (0 = IP target)
     
     // AGGIUNTO SECONDO LA RICHIESTA DEL CLIENTE:
     // Memorizziamo la porta esatta come numero intero a 16 bit (senza conversioni di byte order)
@@ -158,12 +160,21 @@ extern udp_relay_data udp_relays[MAX_UDP_SOCKETS];
 
 // Funzione per salvare l'associazione UDP
 int save_udp_relay_info(int sockfd, const struct sockaddr *relay_addr, socklen_t relay_len, 
-                        const struct sockaddr *target_addr, socklen_t target_len, int control_sock);
+                        const struct sockaddr *target_addr, socklen_t target_len,
+                        const char *target_hostname, size_t target_hostname_len, int control_sock);
 
 // Funzione per ottenere l'associazione UDP
 udp_relay_data *get_udp_relay_info(int sockfd);
 
-// Funzione per cancellare l'associazione UDP
+// Safe copy of the UDP association (avoids using pointers after unlock)
+int get_udp_relay_info_copy(int sockfd, udp_relay_data *out);
+int get_udp_relay_info_at(int idx, udp_relay_data *out);
+
+// Update the target of an already-associated UDP socket (e.g. reconnect or sendto with a new destination)
+int update_udp_relay_target(int sockfd, const struct sockaddr *target_addr, socklen_t target_len,
+                            const char *target_hostname, size_t target_hostname_len);
+
+// Remove a UDP association (matches on client or control socket)
 void remove_udp_relay_info(int sockfd);
 
 // Funzione per trovare l'indice dell'associazione UDP per un socket

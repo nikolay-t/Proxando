@@ -8,7 +8,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <assert.h>
 #include <string.h>
 #include <stdint.h>
@@ -34,6 +34,26 @@ typedef struct {
 	uint32_t capa;
 	string_hash_tuple** list;
 } internal_ip_lookup_table;
+
+/* Lifetime / memory notes for the remote-DNS fake-IP table:
+ *
+ * - The 224.x.y.z (remote_dns_subnet) addresses are NOT allocated memory.
+ *   They are a pure encoding: octets 1-3 hold index+1 into this table
+ *   (see make_internal_ip()/index_from_internal_ip()). Max ~16.7M entries.
+ *
+ * - This table is APPEND-ONLY. Entries are never removed or freed
+ *   individually; `list` grows by realloc() in chunks of 16 and each entry
+ *   costs one string_hash_tuple + one hostname copy (~tens of bytes each).
+ *
+ * - The table lives in an anonymous MAP_SHARED mmap (see at_init()), so it
+ *   is shared with fork()ed children and persists for the whole process (or
+ *   daemon) lifetime. at_close() only stops the allocator thread; the kernel
+ *   reclaims the mapping at exit.
+ *
+ * - Consequence: a long-running application resolving a very large number of
+ *   DISTINCT hostnames grows this table without bound. Lookups are also
+ *   O(n) linear scans. For normal use this is a non-issue, but it is a real
+ *   (if unlikely) memory-exhaustion vector worth knowing about. */
 
 static void *dumpstring(char* s, size_t len) {
 	char* p = malloc(len);
@@ -149,25 +169,38 @@ static pthread_t allocator_thread;
 int req_pipefd[2];
 int resp_pipefd[2];
 
+/* Use poll() instead of select(): sandboxed applications such as Firefox
+ * block the select(2) syscall via seccomp, which kills the process when a
+ * child resolves a remote-DNS fake IP. poll(2) is allowed and has no
+ * FD_SETSIZE fd limit. */
 static int wait_data(int readfd) {
 	PFUNC();
-	fd_set fds;
-	FD_ZERO(&fds);
-	FD_SET(readfd, &fds);
-	int ret;
-	while((ret = select(readfd+1, &fds, NULL, NULL, NULL)) <= 0) {
-		if(ret < 0) {
-			int e = errno;
-			if(e == EINTR) continue;
-#ifdef __GLIBC__
-			char emsg[1024];
-			char* x = strerror_r(errno, emsg, sizeof emsg);
-			dprintf(2, "select2: %s\n", x);
-#endif
-			return 0;
+	struct pollfd pfd;
+	pfd.fd = readfd;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	for (;;) {
+		int ret = poll(&pfd, 1, -1);
+		if (ret > 0) {
+			if (pfd.revents & POLLNVAL) {
+				errno = EBADF;
+				return 0;
+			}
+			return 1;
 		}
+		if (ret == 0)
+			continue;
+		if (errno == EINTR) {
+			pfd.revents = 0;
+			continue;
+		}
+#ifdef __GLIBC__
+		char emsg[1024];
+		char* x = strerror_r(errno, emsg, sizeof emsg);
+		dprintf(2, "poll: %s\n", x);
+#endif
+		return 0;
 	}
-	return 1;
 }
 
 static int trywrite(int fd, void* buf, size_t bytes) {

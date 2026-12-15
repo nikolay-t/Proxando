@@ -92,6 +92,11 @@ typedef uid_t (*geteuid_t)(void);
 typedef gid_t (*getgid_t)(void);
 typedef gid_t (*getegid_t)(void);
 typedef int (*open_t)(const char *pathname, int flags, ...);
+#ifdef __GLIBC__
+typedef int (*sendmmsg_t)(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags);
+typedef int (*recvmmsg_t)(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
+                          struct timespec *timeout);
+#endif
 
 ioctl_t true_ioctl;
 getifaddrs_t true_getifaddrs;
@@ -105,6 +110,10 @@ geteuid_t true_geteuid;
 getgid_t true_getgid;
 getegid_t true_getegid;
 open_t true_open;
+#ifdef __GLIBC__
+sendmmsg_t true_sendmmsg;
+recvmmsg_t true_recvmmsg;
+#endif
 
 // Flag per indicare se stiamo gestendo socket netlink
 static int netlink_socket_fd = -1;
@@ -147,7 +156,7 @@ int proxychains_strict_proxy = 1; // Per default, impediamo le connessioni diret
 int proxychains_got_chain_data = 0;
 unsigned int proxychains_max_chain = 1;
 int proxychains_quiet_mode = 0;
-int proxychains_force_udp_mode = 0;
+int proxychains_nmap_compat_mode = 0;
 int proxychains_selected_proxy_id = 0; // ID del proxy selezionato (0 = usa tutti)
 enum dns_lookup_flavor proxychains_resolver = DNSLF_LIBC;
 localaddr_arg localnet_addr[MAX_LOCALNET];
@@ -221,11 +230,11 @@ static void do_init(void) {
         if(env && *env == '1')
                 proxychains_quiet_mode = 1;
         
-        env = getenv(PROXYCHAINS_FORCE_UDP_ENV_VAR);
+        env = getenv("PROXYCHAINS_NMAP_COMPAT");
         if(env && *env == '1') {
-                proxychains_force_udp_mode = 1;
+                proxychains_nmap_compat_mode = 1;
                 if (!proxychains_quiet_mode)
-                        proxychains_write_log(LOG_PREFIX "UDP mode forced\n");
+                        proxychains_write_log(LOG_PREFIX "nmap compat mode enabled\n");
         }
         
         env = getenv("PROXYCHAINS_PROXY_ID");
@@ -707,28 +716,21 @@ HOOKFUNC(int, close, int fd) {
                 return 0;
         }
         
-        // Verifichiamo se questo socket è associato a un relay UDP
-        udp_relay_data *relay_info = get_udp_relay_info(fd);
-        if (relay_info && relay_info->in_use) {
-            PDEBUG("Closing UDP socket %d with associated control socket %d\n", 
-                   fd, relay_info->control_sock);
-            
-            // IMPORTANTE: NON chiudiamo il socket di controllo quando chiudiamo il socket UDP
-            // Secondo il protocollo SOCKS5, la connessione TCP di controllo deve rimanere 
-            // aperta per tutta la durata della sessione UDP
-            
-            // Se il socket che stiamo chiudendo è il socket di controllo, allora
-            // dobbiamo chiudere anche il socket UDP client associato
-            if (fd == relay_info->control_sock && relay_info->client_sock >= 0 && relay_info->client_sock != fd) {
-                PDEBUG("This is a control socket, also closing the associated UDP client socket %d\n",
-                      relay_info->client_sock);
-                true_close(relay_info->client_sock);
-            }
-            
-            // Rimuoviamo l'associazione solo se stiamo chiudendo il socket UDP client
-            // (non il socket di controllo)
-            if (fd == relay_info->client_sock) {
-                PDEBUG("Removing UDP relay info for UDP client socket %d\n", fd);
+        // UDP relay cleanup: if the UDP client socket is closed, the SOCKS5
+        // association ends and we can also close the TCP control socket. If
+        // the control socket is closed, the entry must still be removed to
+        // avoid fd reuse.
+        udp_relay_data relay_info;
+        if (get_udp_relay_info_copy(fd, &relay_info)) {
+            if (fd == relay_info.client_sock) {
+                PDEBUG("Closing UDP client socket %d, closing control socket %d\n",
+                       fd, relay_info.control_sock);
+                if (relay_info.control_sock >= 0 && relay_info.control_sock != fd)
+                    true_close(relay_info.control_sock);
+                remove_udp_relay_info(fd);
+            } else if (fd == relay_info.control_sock) {
+                PDEBUG("Closing UDP control socket %d, dropping relay for client %d\n",
+                       fd, relay_info.client_sock);
                 remove_udp_relay_info(fd);
             }
         }
@@ -781,22 +783,35 @@ HOOKFUNC(int, close_range, unsigned first, unsigned last, int flags) {
                 return errno = 0;
         }
         
-        // Chiudiamo i socket UDP associati nell'intervallo
-        for (unsigned int fd = first; fd <= last; fd++) {
-            udp_relay_data *relay_info = get_udp_relay_info(fd);
-            if (relay_info && relay_info->in_use) {
-                PDEBUG("Closing UDP socket %d in range with associated control socket %d\n", 
-                       fd, relay_info->control_sock);
-                
-                // Chiudiamo anche il socket di controllo se è al di fuori dell'intervallo
-                if (relay_info->control_sock >= 0 && 
-                    (relay_info->control_sock < first || relay_info->control_sock > last)) {
-                    true_close(relay_info->control_sock);
-                }
-                
-                // Rimuoviamo l'associazione
-                remove_udp_relay_info(fd);
-            }
+        // UDP relay cleanup for close_range(): if either endpoint (UDP client
+        // or TCP control) falls inside the range, the association is no longer
+        // valid. Close the outside endpoint only if it isn't already covered
+        // by the close_range, then drop the entry.
+        for (int idx = 0; idx < MAX_UDP_SOCKETS; idx++) {
+            udp_relay_data relay_info;
+            if (!get_udp_relay_info_at(idx, &relay_info))
+                continue;
+
+            int client_in = relay_info.client_sock >= 0 &&
+                (unsigned int)relay_info.client_sock >= first &&
+                (unsigned int)relay_info.client_sock <= last;
+            int control_in = relay_info.control_sock >= 0 &&
+                (unsigned int)relay_info.control_sock >= first &&
+                (unsigned int)relay_info.control_sock <= last;
+
+            if (!client_in && !control_in)
+                continue;
+
+            PDEBUG("close_range: dropping UDP relay client=%d control=%d\n",
+                   relay_info.client_sock, relay_info.control_sock);
+            if (relay_info.client_sock >= 0 && !client_in)
+                true_close(relay_info.client_sock);
+            if (relay_info.control_sock >= 0 && !control_in)
+                true_close(relay_info.control_sock);
+            if (relay_info.client_sock >= 0)
+                remove_udp_relay_info(relay_info.client_sock);
+            else
+                remove_udp_relay_info(relay_info.control_sock);
         }
         
         if(proxychains_resolver != DNSLF_RDNS_THREAD) return true_close_range(first, last, flags);
@@ -833,118 +848,39 @@ HOOKFUNC(int, close_range, unsigned first, unsigned last, int flags) {
         return res;
 }
 
-// Intercettazione della funzione write() per gestire socket UDP
+// write() interception for UDP sockets using the SOCKS5 relay
 HOOKFUNC(ssize_t, write, int fd, const void *buf, size_t count) {
     INIT();
     PFUNC();
     
-    // Verifichiamo se questo socket è un UDP socket con relay configurato
     int socktype;
     socklen_t optlen = sizeof(socktype);
-    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) == 0) {
-        if (socktype == SOCK_DGRAM) {
-            PDEBUG("write() chiamata su socket UDP (fd=%d)\n", fd);
-            
-            // Controlliamo se esiste un'associazione UDP per questo socket
-            udp_relay_data *relay_info = get_udp_relay_info(fd);
-            if (relay_info && relay_info->in_use) {
-                PDEBUG("write() su socket UDP (fd=%d) con relay UDP configurato\n", fd);
-                
-                // SOLUZIONE per l'errore "Destination address required":
-                // Dobbiamo utilizzare l'indirizzo di destinazione originale invece di NULL
-                // Questo è fondamentale quando using ncat che usa la funzione write() direttamente
-                struct sockaddr_storage target_addr;
-                memset(&target_addr, 0, sizeof(target_addr));
-                memcpy(&target_addr, &relay_info->target, relay_info->target_len);
-                
-                char ip_str[INET6_ADDRSTRLEN];
-                uint16_t port;
-                socklen_t addr_len;
-                
-                if (target_addr.ss_family == AF_INET) {
-                        struct sockaddr_in *sin = (struct sockaddr_in*)&target_addr;
-                        inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str));
-                        port = ntohs(sin->sin_port);
-                        addr_len = sizeof(struct sockaddr_in);
-                } else if (target_addr.ss_family == AF_INET6) {
-                        struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)&target_addr;
-                        inet_ntop(AF_INET6, &sin6->sin6_addr, ip_str, sizeof(ip_str));
-                        port = ntohs(sin6->sin6_port);
-                        addr_len = sizeof(struct sockaddr_in6);
-                } else {
-                        PDEBUG("write(): Unsupported address family %d\n", target_addr.ss_family);
-                        errno = EAFNOSUPPORT;
-                        return -1;
-                }
-                
-                PDEBUG("write(): Usando l'indirizzo target originale: %s:%d (family=%d)\n", 
-                       ip_str, port, target_addr.ss_family);
-                
-                return sendto(fd, buf, count, 0, 
-                            (struct sockaddr*)&target_addr, 
-                            addr_len);
-            }
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) == 0 && socktype == SOCK_DGRAM) {
+        udp_relay_data relay_info;
+        if (get_udp_relay_info_copy(fd, &relay_info) && relay_info.client_sock == fd) {
+            PDEBUG("write() su socket UDP (fd=%d) con relay UDP configurato\n", fd);
+            return sendto(fd, buf, count, 0, NULL, 0);
         }
     }
     
-    // Se non è un socket UDP o non ha relay configurato, chiamiamo write() originale
     return true_write(fd, buf, count);
 }
 
-// Intercettazione della funzione send() per gestire socket UDP
+// send() interception for UDP sockets using the SOCKS5 relay
 HOOKFUNC(ssize_t, send, int sockfd, const void *buf, size_t len, int flags) {
     INIT();
     PFUNC();
     
-    // Verifichiamo se questo socket è un UDP socket con relay configurato
     int socktype;
     socklen_t optlen = sizeof(socktype);
-    if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) == 0) {
-        if (socktype == SOCK_DGRAM) {
-            PDEBUG("send() chiamata su socket UDP (fd=%d)\n", sockfd);
-            
-            // Controlliamo se esiste un'associazione UDP per questo socket
-            udp_relay_data *relay_info = get_udp_relay_info(sockfd);
-            if (relay_info && relay_info->in_use) {
-                PDEBUG("send() su socket UDP (fd=%d) con relay UDP configurato\n", sockfd);
-                
-                // Come per write(), dobbiamo usare l'indirizzo originale per evitare
-                // l'errore "Destination address required"
-                struct sockaddr_storage target_addr;
-                memset(&target_addr, 0, sizeof(target_addr));
-                memcpy(&target_addr, &relay_info->target, relay_info->target_len);
-                
-                char ip_str[INET6_ADDRSTRLEN];
-                uint16_t port;
-                socklen_t addr_len;
-                
-                if (target_addr.ss_family == AF_INET) {
-                        struct sockaddr_in *sin = (struct sockaddr_in*)&target_addr;
-                        inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str));
-                        port = ntohs(sin->sin_port);
-                        addr_len = sizeof(struct sockaddr_in);
-                } else if (target_addr.ss_family == AF_INET6) {
-                        struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)&target_addr;
-                        inet_ntop(AF_INET6, &sin6->sin6_addr, ip_str, sizeof(ip_str));
-                        port = ntohs(sin6->sin6_port);
-                        addr_len = sizeof(struct sockaddr_in6);
-                } else {
-                        PDEBUG("send(): Unsupported address family %d\n", target_addr.ss_family);
-                        errno = EAFNOSUPPORT;
-                        return -1;
-                }
-                
-                PDEBUG("send(): Usando l'indirizzo target originale: %s:%d (family=%d)\n", 
-                       ip_str, port, target_addr.ss_family);
-                
-                return sendto(sockfd, buf, len, flags, 
-                            (struct sockaddr*)&target_addr, 
-                            addr_len);
-            }
+    if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) == 0 && socktype == SOCK_DGRAM) {
+        udp_relay_data relay_info;
+        if (get_udp_relay_info_copy(sockfd, &relay_info) && relay_info.client_sock == sockfd) {
+            PDEBUG("send() su socket UDP (fd=%d) con relay UDP configurato\n", sockfd);
+            return sendto(sockfd, buf, len, flags, NULL, 0);
         }
     }
     
-    // Se non è un socket UDP o non ha relay configurato, chiamiamo send() originale
     return true_send(sockfd, buf, len, flags);
 }
 
@@ -980,11 +916,6 @@ HOOKFUNC(int, connect, int sock, const struct sockaddr *addr, unsigned int len) 
             }
         }
         
-        // Se la modalità UDP è forzata dalla riga di comando, lo notifichiamo
-        if (proxychains_force_udp_mode && socktype == SOCK_DGRAM) {
-            //proxychains_write_log(LOG_PREFIX "UDP socket connection through SOCKS5 proxy\n");
-        }
-
         p_addr_in = &((struct sockaddr_in *) addr)->sin_addr;
         p_addr_in6 = &((struct sockaddr_in6 *) addr)->sin6_addr;
         port = !v6 ? ntohs(((struct sockaddr_in *) addr)->sin_port)
@@ -996,6 +927,12 @@ HOOKFUNC(int, connect, int sock, const struct sockaddr *addr, unsigned int len) 
                 p_addr_in = &v4inv6;
         }
         if(!v6 && !memcmp(p_addr_in, "\0\0\0\0", 4)) {
+                errno = ECONNREFUSED;
+                return -1;
+        }
+        // :: (in6addr_any) is not a valid destination: like 0.0.0.0, we
+        // refuse it instead of forwarding a meaningless target to the proxy.
+        if(v6 && !memcmp(p_addr_in6->s6_addr, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16)) {
                 errno = ECONNREFUSED;
                 return -1;
         }
@@ -1182,7 +1119,7 @@ HOOKFUNC(int, getnameinfo, const struct sockaddr *sa, socklen_t salen,
 HOOKFUNC(uid_t, getuid, void) {
         INIT();
         
-        if (proxychains_force_udp_mode) {
+        if (proxychains_nmap_compat_mode) {
                 PDEBUG("getuid() intercettato - simulo privilegi root per nmap UDP\n");
                 return 0; // Simula root user
         }
@@ -1194,7 +1131,7 @@ HOOKFUNC(uid_t, getuid, void) {
 HOOKFUNC(uid_t, geteuid, void) {
         INIT();
         
-        if (proxychains_force_udp_mode) {
+        if (proxychains_nmap_compat_mode) {
                 PDEBUG("geteuid() intercettato - simulo privilegi root per nmap UDP\n");
                 return 0; // Simula root user
         }
@@ -1238,6 +1175,115 @@ HOOKFUNC(struct hostent*, gethostbyaddr, const void *addr, socklen_t len, int ty
 #   define MSG_FASTOPEN 0x20000000
 #endif
 
+/* Maximum SOCKS5 UDP header size: RSV(2)+FRAG(1)+ATYP(1)+LEN(1)+
+ * domain(255)+PORT(2) = 262 bytes. Used by recvfrom() and as the bound
+ * for hostnames. */
+#define UDP_SOCKS5_MAX_HEADER 262
+
+// Extract the port (network byte order) from the target sockaddr and compute
+// the header size.
+static int udp_target_port_be(const struct sockaddr *target, uint16_t *port_be) {
+    if (target->sa_family == AF_INET) {
+        *port_be = ((const struct sockaddr_in *)target)->sin_port;
+        return 0;
+    }
+    if (target->sa_family == AF_INET6) {
+        *port_be = ((const struct sockaddr_in6 *)target)->sin6_port;
+        return 0;
+    }
+    return -1;
+}
+
+// Send a UDP datagram through the SOCKS5 relay. `hostname_len > 0` means the
+// target is a DNS name (proxy_dns): in that case the IP in `target` is only
+// the internal fake-IP and must be replaced by ATYP=domain in the UDP header.
+static ssize_t udp_relay_send_packet(int sockfd, const void *buf, size_t len, int flags,
+                                     const udp_relay_data *relay,
+                                     const struct sockaddr *target, socklen_t target_len,
+                                     const char *hostname, size_t hostname_len) {
+    (void)target_len;
+    if (!relay || !target) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    uint16_t port_be = 0;
+    if (udp_target_port_be(target, &port_be) != 0) {
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
+
+    size_t header_size;
+    unsigned char atyp;
+    if (hostname_len > 0) {
+        if (hostname_len > 255) {
+            errno = EINVAL;
+            return -1;
+        }
+        atyp = 3; // domain
+        header_size = 7 + hostname_len;
+    } else if (target->sa_family == AF_INET) {
+        atyp = 1;
+        header_size = 10;
+    } else if (target->sa_family == AF_INET6) {
+        atyp = 4;
+        header_size = 22;
+    } else {
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
+
+    if (len > (size_t)-1 - header_size) {
+        errno = ENOMEM;
+        return -1;
+    }
+
+    unsigned char *udp_buffer = malloc(header_size + len);
+    if (!udp_buffer) {
+        errno = ENOMEM;
+        return -1;
+    }
+
+    // RSV=0, FRAG=0: SOCKS5 does not support fragmentation, so FRAG must be 0.
+    memset(udp_buffer, 0, header_size);
+    udp_buffer[3] = atyp;
+
+    if (atyp == 3) {
+        udp_buffer[4] = (unsigned char)hostname_len;
+        memcpy(udp_buffer + 5, hostname, hostname_len);
+        memcpy(udp_buffer + 5 + hostname_len, &port_be, 2);
+    } else if (atyp == 1) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)target;
+        memcpy(udp_buffer + 4, &sin->sin_addr.s_addr, 4);
+        memcpy(udp_buffer + 8, &port_be, 2);
+    } else {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)target;
+        memcpy(udp_buffer + 4, &sin6->sin6_addr, 16);
+        memcpy(udp_buffer + 20, &port_be, 2);
+    }
+
+    memcpy(udp_buffer + header_size, buf, len);
+
+    struct sockaddr_storage relay_addr;
+    memset(&relay_addr, 0, sizeof(relay_addr));
+    socklen_t relay_len = relay->udp_relay_len;
+    if (relay_len <= 0 || relay_len > (socklen_t)sizeof(relay_addr)) {
+        free(udp_buffer);
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(&relay_addr, &relay->udp_relay, relay_len);
+
+    ssize_t sent = true_sendto(sockfd, udp_buffer, header_size + len, flags,
+                               (struct sockaddr *)&relay_addr, relay_len);
+    free(udp_buffer);
+    if (sent < 0)
+        return sent;
+
+    // sendto() must return the payload byte count, not SOCKS5 header + payload.
+    return (ssize_t)len;
+}
+
 HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
                const struct sockaddr *dest_addr, socklen_t addrlen) {
         INIT();
@@ -1250,328 +1296,47 @@ HOOKFUNC(ssize_t, sendto, int sockfd, const void *buf, size_t len, int flags,
                 addrlen = 0;
                 flags &= ~MSG_FASTOPEN;
         }
-        
-        // Se non c'è un indirizzo di destinazione, verifichiamo se esiste un'associazione UDP
-        if (!dest_addr) {
-            // Controlliamo se questo socket è associato a un relay UDP
-            udp_relay_data *relay_info = get_udp_relay_info(sockfd);
-            if (relay_info && relay_info->in_use) {
-                // Questo è un socket UDP con associazione proxy, dobbiamo formattare il pacchetto
-                // secondo il protocollo SOCKS5 UDP e inviarlo al relay UDP
-                
-                // Formato pacchetto SOCKS5 UDP:
-                // +----+------+------+----------+----------+----------+
-                // |RSV | FRAG | ATYP | DST.ADDR | DST.PORT | DATA     |
-                // +----+------+------+----------+----------+----------+
-                // | 2  |  1   |  1   | Variable |    2     | Variable |
-                // +----+------+------+----------+----------+----------+
-                
-                // Prepariamo il buffer per il datagramma UDP con l'header SOCKS5
-                char *udp_buffer = NULL;
-                size_t header_size = 0;
-                struct sockaddr *target_addr = (struct sockaddr *)&relay_info->target;
-                
-                // Calcoliamo la dimensione dell'header in base al tipo di indirizzo target
-                if (target_addr->sa_family == AF_INET) {
-                    // 2 (RSV) + 1 (FRAG) + 1 (ATYP=IPv4) + 4 (IPv4) + 2 (PORT) = 10 bytes
-                    header_size = 10;
-                } else if (target_addr->sa_family == AF_INET6) {
-                    // 2 (RSV) + 1 (FRAG) + 1 (ATYP=IPv6) + 16 (IPv6) + 2 (PORT) = 22 bytes
-                    header_size = 22;
-                } else {
-                    // Indirizzo non supportato
-                    errno = EAFNOSUPPORT;
-                    return -1;
-                }
-                
-                // Allochiamo il buffer per il datagramma UDP completo
-                udp_buffer = malloc(header_size + len);
-                if (!udp_buffer) {
-                    errno = ENOMEM;
-                    return -1;
-                }
-                
-                // Costruiamo l'header SOCKS5 UDP manualmente byte per byte
-                // RSV (2 bytes) + FRAG (1 byte)
-                memset(udp_buffer, 0, 3);
-                
-                PDEBUG("Creazione header UDP SOCKS5...\n");
-                
-                // Prepariamo l'header con gli indirizzi di destinazione
-                if (target_addr->sa_family == AF_INET) {
-                    struct sockaddr_in *sin = (struct sockaddr_in *)target_addr;
-                    PDEBUG("UDP header: IPv4 destination %s:%d\n", 
-                          inet_ntoa(sin->sin_addr), ntohs(sin->sin_port));
-                    
-                    // ATYP = IPv4 (1 byte)
-                    udp_buffer[3] = 1;
-                    
-                    // DST.ADDR (4 bytes) - Indirizzo IPv4 direttamente da sockaddr
-                    // Utilizziamo memcpy per preservare l'ordine dei byte originale, che è già corretto
-                    memcpy(udp_buffer + 4, &sin->sin_addr, 4); // DST.ADDR
-                    
-                    // DST.PORT (2 bytes) - Porta in network byte order (big-endian)
-                    uint16_t port_be = sin->sin_port;
-                    
-                    // Se necessario, assicuriamoci che sia in network byte order
-                    // Questo passaggio è ridondante perché sin->sin_port dovrebbe essere già in 
-                    // network byte order, ma lo facciamo per essere espliciti e documentare l'intenzione
-                    port_be = htons(ntohs(port_be)); 
-                    
-                    memcpy(udp_buffer + 8, &port_be, 2); // DST.PORT
-                    
-                    PDEBUG("IPv4 DST.ADDR bytes: %02x %02x %02x %02x\n", 
-                           udp_buffer[4], udp_buffer[5], udp_buffer[6], udp_buffer[7]);
-                    PDEBUG("IPv4 DST.PORT bytes: %02x %02x (port=%d)\n", 
-                           udp_buffer[8], udp_buffer[9], ntohs(sin->sin_port));
-                } else if (target_addr->sa_family == AF_INET6) {
-                    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)target_addr;
-                    char ipv6str[INET6_ADDRSTRLEN];
-                    inet_ntop(AF_INET6, &sin6->sin6_addr, ipv6str, sizeof(ipv6str));
-                    PDEBUG("UDP header: IPv6 destination [%s]:%d\n", 
-                          ipv6str, ntohs(sin6->sin6_port));
-                    udp_buffer[3] = 4; // ATYP = IPv6
-                    
-                    // DST.ADDR (16 bytes) - Indirizzo IPv6 direttamente da sockaddr
-                    // Utilizziamo memcpy per preservare l'ordine dei byte originale, che è già corretto
-                    memcpy(udp_buffer + 4, &sin6->sin6_addr, 16); // DST.ADDR
-                    
-                    // DST.PORT (2 bytes) - Porta in network byte order (big-endian)
-                    uint16_t port_be = sin6->sin6_port;
-                    
-                    // Se necessario, assicuriamoci che sia in network byte order
-                    // Questo passaggio è ridondante perché sin6->sin6_port dovrebbe essere già in 
-                    // network byte order, ma lo facciamo per essere espliciti e documentare l'intenzione
-                    port_be = htons(ntohs(port_be)); 
-                    
-                    PDEBUG("UDP header port (IPv6): Port value: 0x%04x (%d)\n", 
-                           port_be, ntohs(port_be));
-                    
-                    // Debug - byte per byte
-                    unsigned char *target_port_bytes = (unsigned char*)&port_be;
-                    PDEBUG("Target port bytes (IPv6): %02x %02x\n", 
-                           target_port_bytes[0], target_port_bytes[1]);
-                    
-                    memcpy(udp_buffer + 20, &port_be, 2); // DST.PORT
-                }
-                
-                // Dump esadecimale completo dell'header UDP SOCKS5
-                PDEBUG("HEADER UDP SOCKS5 COMPLETO (%zu bytes): ", header_size);
-                for (int i = 0; i < header_size; i++) {
-                    PDEBUG("%02x ", (unsigned char)udp_buffer[i]);
-                }
-                PDEBUG("\n");
-                
-                // Copiamo i dati originali dopo l'header
-                memcpy(udp_buffer + header_size, buf, len);
-                
-                // Inviamo il datagramma UDP al relay
-                struct sockaddr *relay_addr = (struct sockaddr *)&relay_info->udp_relay;
-                socklen_t relay_len = relay_info->udp_relay_len;
-                
-                // Debug dell'indirizzo relay UDP
-                char ip_str[INET6_ADDRSTRLEN];
-                void *addr_ptr = NULL;
-                
-                if (relay_addr->sa_family == AF_INET) {
-                    struct sockaddr_in *sin = (struct sockaddr_in *)relay_addr;
-                    addr_ptr = &sin->sin_addr;
-                    inet_ntop(AF_INET, addr_ptr, ip_str, sizeof(ip_str));
-                    
-                    // IMPORTANTE: Utilizziamo la porta esatta salvata in precedenza
-                    // anziché quella presente nel sockaddr (che potrebbe essere stata convertita)
-                    uint16_t exact_port_value = relay_info->exact_relay_port;
-                    PDEBUG("exact_port_value da relay_info = 0x%04x (%d)\n", exact_port_value, (int)exact_port_value);
-                    
-                    // CORREZIONE CRITICA: Dobbiamo usare esattamente l'ordine dei byte che proviene dalla risposta SOCKS5
-                    // Le porte in sockaddr_in sono in network byte order, e abbiamo salvato la porta esattamente come
-                    // l'abbiamo ricevuta dal server SOCKS5, quindi dobbiamo assicurarci che l'ordine dei byte sia preservato
-                    
-                    // Otteniamo i singoli byte della porta
-                    unsigned char port_byte1 = (exact_port_value >> 8) & 0xFF;   // byte più significativo
-                    unsigned char port_byte2 = exact_port_value & 0xFF;          // byte meno significativo
-                    
-                    // Assembliamo la porta mantenendo l'ordine originale dei byte
-                    sin->sin_port = (port_byte1 << 8) | port_byte2;
-                    
-                    PDEBUG("sin->sin_port dopo assegnazione = 0x%04x (%d)\n", sin->sin_port, (int)sin->sin_port);
-                    
-                    // Verifica che la porta non sia zero
-                    if (exact_port_value == 0) {
-                        PDEBUG("ERROR: Relay port is 0, this will fail! Check UDP relay setup\n");
-                    }
-                    
-                    PDEBUG("SENDTO: Utilizzo diretto della porta UDP esatta ricevuta dal SOCKS5\n");
-                    PDEBUG("Sending UDP packet to relay: IPv4 %s\n", ip_str);
-                    PDEBUG("Porta esatta salvata: 0x%04x (valore originale decimal: %d)\n", 
-                           exact_port_value, exact_port_value);
-                    
-                    // NESSUNA MODIFICA al socket originale - usiamo esattamente quello che abbiamo ricevuto
-                    
-                    // Eseguiamo un'ispezione byte per byte dell'indirizzo di relay
-                    unsigned char* addr_bytes = (unsigned char*)&sin->sin_addr.s_addr;
-                    unsigned char* port_bytes = (unsigned char*)&sin->sin_port;
-                    PDEBUG("Relay IPv4 bytes: %02x.%02x.%02x.%02x\n", 
-                          addr_bytes[0], addr_bytes[1], addr_bytes[2], addr_bytes[3]);
-                    PDEBUG("Relay port bytes: %02x.%02x\n", 
-                          port_bytes[0], port_bytes[1]);
-                    
-                    // Verifica che l'indirizzo non sia 0.0.0.0
-                    if (sin->sin_addr.s_addr == 0 || sin->sin_addr.s_addr == htonl(INADDR_ANY)) {
-                        PDEBUG("WARNING: UDP relay address is 0.0.0.0, this may not work!\n");
-                    }
-                } else if (relay_addr->sa_family == AF_INET6) {
-                    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)relay_addr;
-                    addr_ptr = &sin6->sin6_addr;
-                    inet_ntop(AF_INET6, addr_ptr, ip_str, sizeof(ip_str));
-                    
-                    // IMPORTANTE: Utilizziamo la porta esatta salvata in precedenza
-                    // anziché quella presente nel sockaddr (che potrebbe essere stata convertita)
-                    uint16_t exact_port_value = relay_info->exact_relay_port;
-                    
-                    // CORREZIONE CRITICA: Preserviamo l'ordine dei byte originale
-                    // Otteniamo i singoli byte della porta
-                    unsigned char port_byte1 = (exact_port_value >> 8) & 0xFF;   // byte più significativo 
-                    unsigned char port_byte2 = exact_port_value & 0xFF;          // byte meno significativo
-                    
-                    // Assembliamo la porta mantenendo l'ordine originale dei byte
-                    sin6->sin6_port = (port_byte1 << 8) | port_byte2;
-                    
-                    PDEBUG("SENDTO IPv6: Utilizzo diretto della porta UDP esatta ricevuta dal SOCKS5\n");
-                    PDEBUG("Sending UDP packet to relay: IPv6 %s\n", ip_str);
-                    PDEBUG("Porta esatta salvata IPv6: 0x%04x (%d)\n", 
-                           exact_port_value, ntohs(exact_port_value));
-                    
-                    // Verifica che la porta non sia zero
-                    if (exact_port_value == 0) {
-                        PDEBUG("ERROR: Relay port is 0, this will fail! Check UDP relay setup\n");
-                    }
-                    
-                    // Debug byte per byte dell'indirizzo IPv6
-                    unsigned char* port_bytes = (unsigned char*)&sin6->sin6_port;
-                    PDEBUG("IPv6 port bytes: %02x.%02x\n", 
-                          port_bytes[0], port_bytes[1]);
-                    
-                    // Verifica se l'indirizzo è ::
-                    struct in6_addr zero_addr;
-                    memset(&zero_addr, 0, sizeof(zero_addr));
-                    if (memcmp(&sin6->sin6_addr, &zero_addr, sizeof(struct in6_addr)) == 0) {
-                        PDEBUG("WARNING: UDP relay address is ::, this may not work!\n");
-                    }
-                }
-                
-                // Debug del contenuto del pacchetto UDP
-                PDEBUG("UDP packet header bytes: ");
-                for (int i = 0; i < header_size; i++) {
-                    PDEBUG("%02x ", (unsigned char)udp_buffer[i]);
-                }
-                PDEBUG("\n");
-                
-                // Debug del contenuto del messaggio
-                if (len < 32) {
-                    PDEBUG("UDP message: ");
-                    for (int i = 0; i < len; i++) {
-                        if (isprint(((const char*)buf)[i])) {
-                            PDEBUG("%c", ((const char*)buf)[i]);
-                        } else {
-                            PDEBUG("\\x%02x", (unsigned char)((const char*)buf)[i]);
-                        }
-                    }
-                    PDEBUG("\n");
-                }
-                
-                // Inviamo con un breve ritardo per evitare problemi di timing
-                // (alcuni proxy richiedono tempo per elaborare la richiesta UDP ASSOCIATE)
-                struct timespec delay;
-                delay.tv_sec = 0;
-                delay.tv_nsec = 50000000; // 50 milliseconds
-                nanosleep(&delay, NULL);
-                
-                // Debug prima dell'invio effettivo
-                if (relay_addr->sa_family == AF_INET) {
-                    struct sockaddr_in *sin = (struct sockaddr_in *)relay_addr;
-                    char ipstr[INET_ADDRSTRLEN];
-                    inet_ntop(AF_INET, &sin->sin_addr, ipstr, sizeof(ipstr));
-                    PDEBUG("SENDTO UDP RELAY: Inviando a %s, porta raw=0x%04x (%d)\n", 
-                           ipstr, sin->sin_port, sin->sin_port);
-                    
-                    // Mostrazione byte per byte dell'indirizzo
-                    unsigned char *port_bytes = (unsigned char *)&sin->sin_port;
-                    PDEBUG("SENDTO PORT BYTES: %02x %02x\n", port_bytes[0], port_bytes[1]);
-                } else if (relay_addr->sa_family == AF_INET6) {
-                    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)relay_addr;
-                    char ipstr[INET6_ADDRSTRLEN];
-                    inet_ntop(AF_INET6, &sin6->sin6_addr, ipstr, sizeof(ipstr));
-                    PDEBUG("SENDTO UDP RELAY IPv6: Inviando a [%s], porta raw=0x%04x (%d)\n", 
-                           ipstr, sin6->sin6_port, sin6->sin6_port);
-                    
-                    // Mostrazione byte per byte dell'indirizzo IPv6
-                    unsigned char *port_bytes = (unsigned char *)&sin6->sin6_port;
-                    PDEBUG("SENDTO IPv6 PORT BYTES: %02x %02x\n", port_bytes[0], port_bytes[1]);
-                }
 
-                ssize_t sent = true_sendto(sockfd, udp_buffer, header_size + len, flags, 
-                                        relay_addr, relay_len);
-                
-                if (sent < 0) {
-                    PDEBUG("Error sending UDP packet to relay: %s\n", strerror(errno));
-                    free(udp_buffer);
-                    return sent; // Errore durante l'invio
-                }
-                
-                PDEBUG("Successfully sent %zd bytes to UDP relay\n", sent);
-                
-                free(udp_buffer); // Liberiamo il buffer allocato
-                
-                // Restituiamo la lunghezza originale dei dati, non includendo l'header
-                return len;
-            }
-            
-            // Se non abbiamo associazioni UDP, inviamo normalmente
-            return true_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
-        }
-        
-        // Se c'è un indirizzo di destinazione, verifichiamo se è un socket UDP
         int socktype;
         socklen_t optlen = sizeof(socktype);
-        if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) == 0) {
-            if (socktype == SOCK_DGRAM) {
-                sa_family_t fam = SOCKFAMILY(*dest_addr);
-                if (fam == AF_INET || fam == AF_INET6) {
-                    char ip_str[INET6_ADDRSTRLEN];
-                    uint16_t port;
-                    
-                    if (fam == AF_INET) {
-                        struct sockaddr_in *sin = (struct sockaddr_in*)dest_addr;
-                        inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str));
-                        port = ntohs(sin->sin_port);
-                    } else {
-                        struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)dest_addr;
-                        inet_ntop(AF_INET6, &sin6->sin6_addr, ip_str, sizeof(ip_str));
-                        port = ntohs(sin6->sin6_port);
-                    }
-                    
-                    PDEBUG("Detected UDP sendto() to %s:%d (family=%d), trying to connect socket first\n",
-                           ip_str, port, fam);
-                    
-                    // Effettua la connessione attraverso il proxy chain
-                    // Questo avvierà il processo di UDP ASSOCIATE
-                    if (connect(sockfd, dest_addr, addrlen) == 0) {
-                        PDEBUG("UDP socket successfully connected through SOCKS5 proxy\n");
-                        
-                        // Ora che il socket è collegato, richiama sendto con dest_addr=NULL
-                        // per riutilizzare la logica sopra che gestisce l'header UDP SOCKS5
-                        return sendto(sockfd, buf, len, flags, NULL, 0);
-                    } else {
-                        PDEBUG("Failed to connect UDP socket through proxy\n");
-                    }
-                }
-            }
+        if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) != 0 ||
+            socktype != SOCK_DGRAM) {
+            return true_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
         }
-        
-        // Se non è un socket UDP o non siamo riusciti a connetterci al proxy,
-        // usiamo il comportamento predefinito
-        return true_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
+
+        udp_relay_data relay;
+        int have_relay = get_udp_relay_info_copy(sockfd, &relay) && relay.client_sock == sockfd;
+
+        if (dest_addr) {
+            sa_family_t fam = SOCKFAMILY(*dest_addr);
+            if (fam != AF_INET && fam != AF_INET6) {
+                errno = EAFNOSUPPORT;
+                return -1;
+            }
+
+            // UDP is connectionless: every sendto() may carry a different
+            // destination. connect() creates the SOCKS5 association the first
+            // time and only updates the saved target on later calls.
+            if (connect(sockfd, dest_addr, addrlen) != 0)
+                return -1; // no direct-send fallback: remote UDP must go through the proxy
+
+            if (!get_udp_relay_info_copy(sockfd, &relay) || relay.client_sock != sockfd) {
+                // local/localnet target: connect() connected the UDP socket,
+                // so send without dest_addr to avoid EISCONN.
+                return true_sendto(sockfd, buf, len, flags, NULL, 0);
+            }
+
+            return udp_relay_send_packet(sockfd, buf, len, flags, &relay,
+                                         &relay.target, relay.target_len,
+                                         relay.target_hostname, relay.target_hostname_len);
+        }
+
+        if (!have_relay)
+            return true_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
+
+        return udp_relay_send_packet(sockfd, buf, len, flags, &relay,
+                                     &relay.target, relay.target_len,
+                                     relay.target_hostname, relay.target_hostname_len);
 }
 
 // Aggiungiamo il supporto per socket() per monitoraggio
@@ -1579,43 +1344,8 @@ HOOKFUNC(int, socket, int domain, int type, int protocol) {
         INIT();
         PFUNC();
         
-        // LOGGING DETTAGLIATO per nmap UDP
-        if (proxychains_force_udp_mode) {
-                char domain_str[64], type_str[64], protocol_str[64];
-                
-                // Decodifica dominio
-                switch(domain) {
-                        case AF_INET: strcpy(domain_str, "AF_INET"); break;
-                        case AF_INET6: strcpy(domain_str, "AF_INET6"); break;
-                        case AF_NETLINK: strcpy(domain_str, "AF_NETLINK"); break;
-                        case AF_PACKET: strcpy(domain_str, "AF_PACKET"); break;
-                        case AF_UNIX: strcpy(domain_str, "AF_UNIX"); break;
-                        default: snprintf(domain_str, sizeof(domain_str), "UNKNOWN_%d", domain);
-                }
-                
-                // Decodifica tipo
-                switch(type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) {
-                        case SOCK_STREAM: strcpy(type_str, "SOCK_STREAM"); break;
-                        case SOCK_DGRAM: strcpy(type_str, "SOCK_DGRAM"); break;
-                        case SOCK_RAW: strcpy(type_str, "SOCK_RAW"); break;
-                        default: snprintf(type_str, sizeof(type_str), "UNKNOWN_%d", type);
-                }
-                
-                // Decodifica protocollo
-                switch(protocol) {
-                        case IPPROTO_TCP: strcpy(protocol_str, "IPPROTO_TCP"); break;
-                        case IPPROTO_UDP: strcpy(protocol_str, "IPPROTO_UDP"); break;
-                        case IPPROTO_ICMP: strcpy(protocol_str, "IPPROTO_ICMP"); break;
-                        case 0: strcpy(protocol_str, "IPPROTO_DEFAULT"); break;
-                        default: snprintf(protocol_str, sizeof(protocol_str), "PROTO_%d", protocol);
-                }
-                
-                PDEBUG("*** NMAP SOCKET CREATE: domain=%s, type=%s, protocol=%s ***\n", 
-                       domain_str, type_str, protocol_str);
-        }
-        
-        // Gestione socket netlink per nmap routing - permetti sempre in modalità UDP
-        if (domain == AF_NETLINK && proxychains_force_udp_mode) {
+        // netlink socket handling for nmap compat - always allow in compat mode
+        if (domain == AF_NETLINK && proxychains_nmap_compat_mode) {
                 PDEBUG("Socket netlink per routing - permetto in modalità UDP\n");
                 int sockfd = true_socket(domain, type, protocol);
                 if (sockfd >= 0) {
@@ -1625,15 +1355,15 @@ HOOKFUNC(int, socket, int domain, int type, int protocol) {
                 return sockfd;
         }
         
-        // Permetti socket AF_PACKET per nmap - necessari per catturare risposte UDP
-        if (domain == AF_PACKET && proxychains_force_udp_mode) {
+        // Allow AF_PACKET sockets only in nmap compat mode
+        if (domain == AF_PACKET && proxychains_nmap_compat_mode) {
                 PDEBUG("Socket AF_PACKET in modalità UDP - permetto per nmap (necessario per packet capture)\n");
                 // Permetti la creazione del socket AF_PACKET
                 return true_socket(domain, type, protocol);
         }
         
-        // Gestione socket per nmap senza privilegi root
-        if (type == SOCK_RAW && (domain == AF_INET || domain == AF_INET6) && proxychains_force_udp_mode) {
+        // Raw socket handling only in nmap compat mode
+        if (type == SOCK_RAW && (domain == AF_INET || domain == AF_INET6) && proxychains_nmap_compat_mode) {
                 PDEBUG("Raw socket richiesto domain=%d protocol=%d - simulo per nmap non-root\n", domain, protocol);
                 
                 // Simula la creazione di raw socket per nmap senza root
@@ -1667,300 +1397,204 @@ HOOKFUNC(ssize_t, recvfrom, int sockfd, void *buf, size_t len, int flags,
         
         int socktype;
         socklen_t optlen = sizeof(socktype);
-        
-        // Controlliamo se è un socket UDP
-        if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) == 0 && socktype == SOCK_DGRAM) {
-            PDEBUG("Receiving data on UDP socket (fd=%d)\n", sockfd);
-            
-            // AGGIUNTO DEBUG: Dump delle associazioni UDP attive
-            PDEBUG("Checking UDP relay associations for socket %d\n", sockfd);
-            for (int i = 0; i < MAX_UDP_SOCKETS; i++) {
-                if (udp_relays[i].in_use) {
-                    PDEBUG("Found active UDP relay[%d]: socket=%d, control=%d\n", 
-                           i, sockfd, udp_relays[i].control_sock);
-                }
-            }
-            
-            // Controlliamo se questo socket è associato a un relay UDP
-            udp_relay_data *relay_info = get_udp_relay_info(sockfd);
-            if (relay_info && relay_info->in_use) {
-                PDEBUG("Using UDP relay for recvfrom on socket %d, control_sock=%d\n", 
-                       sockfd, relay_info->control_sock);
-                
-                // Per la ricezione di datagrammi UDP attraverso SOCKS5, dobbiamo:
-                // 1. Ricevere il datagramma UDP dal relay
-                // 2. Estrarre l'header SOCKS5 UDP
-                // 3. Copiare i dati nel buffer fornito dall'utente
-                
-                // Allochiamo un buffer temporaneo abbastanza grande per contenere il datagramma UDP con header SOCKS5
-                // L'header SOCKS5 UDP può essere fino a 22 byte (per IPv6)
-                char *udp_buffer = malloc(len + 22);
-                if (!udp_buffer) {
-                    errno = ENOMEM;
-                    return -1;
-                }
-                
-                // Riceviamo il datagramma UDP dal relay
-                
-                PDEBUG("Waiting for UDP data from relay, buffer size: %zu\n", len + 22);
-                
-                // Impostiamo il socket in modalità non bloccante per il timeout
-                int sock_flags = fcntl(sockfd, F_GETFL, 0);
-                fcntl(sockfd, F_SETFL, sock_flags | O_NONBLOCK);
-                
-                // Prepariamo poll per il timeout
-                struct pollfd pfd;
-                pfd.fd = sockfd;
-                pfd.events = POLLIN;
-                
-                // Attendiamo fino a 7 secondi per i dati (aumentato per debug)
-                int poll_ret = poll(&pfd, 1, 7000);
-                
-                if (poll_ret <= 0) {
-                    // Timeout o errore
-                    PDEBUG("Timeout or error waiting for UDP data: %d\n", poll_ret);
-                    fcntl(sockfd, F_SETFL, sock_flags); // Ripristiniamo i flag originali
-                    free(udp_buffer);
-                    errno = (poll_ret == 0) ? ETIMEDOUT : errno;
-                    return -1;
-                }
-                
-                PDEBUG("Poll success! Data ready to be read on UDP socket %d\n", sockfd);
-                
-                // Riceviamo il datagramma direttamente sul socket UDP esistente
-                PDEBUG("RECVFROM: Receiving UDP data directly on socket %d\n", sockfd);
-                
-                // Impostiamo un timeout per il socket
-                struct timeval tv;
-                tv.tv_sec = 10;
-                tv.tv_usec = 0;
-                setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
-                
-                // Riceviamo la risposta direttamente sul socket originale
-                PDEBUG("Waiting for response on UDP socket %d from SOCKS5 relay\n", sockfd);
-                
-                // Impostiamo il socket in modalità non-bloccante
-                int socket_flags = fcntl(sockfd, F_GETFL, 0);
-                fcntl(sockfd, F_SETFL, socket_flags | O_NONBLOCK);
-                
-                // Prepariamo la struttura per ricevere il pacchetto
-                struct sockaddr_storage relay_resp_addr;
-                memset(&relay_resp_addr, 0, sizeof(relay_resp_addr));
-                socklen_t relay_resp_addrlen = sizeof(relay_resp_addr);
-                
-                PDEBUG("Waiting for UDP data with timeout of 10 seconds\n");
-                
-                // Impostiamo un timeout di 10 secondi
-                // Riutilizziamo la struttura pollfd già dichiarata
-                pfd.fd = sockfd;
-                pfd.events = POLLIN;
-                int poll_result = poll(&pfd, 1, 10000); // 10 secondi
-                
-                if (poll_result <= 0) {
-                    PDEBUG("Poll failed or timed out: %d\n", poll_result);
-                    free(udp_buffer);
-                    return -1;
-                }
-                
-                PDEBUG("Poll indicates data is available\n");
-                
-                // Riceviamo il datagramma UDP
-                ssize_t recv_len = true_recvfrom(sockfd, udp_buffer, len + 100, 0, 
-                                        (struct sockaddr*)&relay_resp_addr, &relay_resp_addrlen);
-                
-                PDEBUG("Received %zd bytes on socket %d\n", recv_len, sockfd);
-                
-                if (recv_len > 0) {
-                    // Stampiamo l'indirizzo del mittente per debug
-                    struct sockaddr_in *sin = (struct sockaddr_in*)&relay_resp_addr;
-                    char addr_str[INET6_ADDRSTRLEN];
-                    inet_ntop(AF_INET, &sin->sin_addr, addr_str, sizeof(addr_str));
-                    PDEBUG("Response received from %s:%d\n", addr_str, ntohs(sin->sin_port));
-                    
-                    // Debug dei primi byte ricevuti
-                    PDEBUG("First bytes: ");
-                    for (int i = 0; i < (recv_len > 16 ? 16 : recv_len); i++) {
-                        PDEBUG("%02x ", (unsigned char)udp_buffer[i]);
-                    }
-                    PDEBUG("\n");
-                }
-                if (recv_len > 0) {
-                    PDEBUG("RECVFROM: Received %zd bytes from relay\n", recv_len);
-                    // Dump dei primi byte
-                    char debug_buf[100];
-                    int max_dump = recv_len > 20 ? 20 : recv_len;
-                    for (int i = 0; i < max_dump; i++) {
-                        sprintf(debug_buf + i*3, "%02x ", (unsigned char)udp_buffer[i]);
-                    }
-                    PDEBUG("RECVFROM: Data: %s\n", debug_buf);
-                } else {
-                    PDEBUG("RECVFROM: Error %d: %s\n", errno, strerror(errno));
-                }
-                
-                // Ripristiniamo i flag originali
-                fcntl(sockfd, F_SETFL, sock_flags);
-                
-                if (recv_len <= 0) {
-                    PDEBUG("recvfrom error: %s\n", strerror(errno));
-                    free(udp_buffer);
-                    return recv_len; // Errore o socket chiuso
-                }
-                
-                PDEBUG("Received %zd bytes from UDP relay\n", recv_len);
-                
-                // Controlliamo se il datagramma è abbastanza grande da contenere almeno l'header minimo SOCKS5 UDP
-                if (recv_len < 4) { // 2 (RSV) + 1 (FRAG) + 1 (ATYP)
-                    // Alcune implementazioni SOCKS5 potrebbero non aggiungere l'header UDP per le risposte
-                    // In questo caso, passiamo direttamente il pacchetto ricevuto
-                    PDEBUG("Received UDP packet is too small for SOCKS5 header, assuming direct response\n");
-                    if (recv_len > 0) {
-                        size_t copy_len = (recv_len <= len) ? recv_len : len;
-                        memcpy(buf, udp_buffer, copy_len);
-                        
-                        // Se richiesto, impostiamo l'indirizzo e la lunghezza del mittente
-                        if (src_addr && addrlen) {
-                            // Usa l'indirizzo target originale per compatibilità
-                            struct sockaddr_storage target_addr;
-                            memset(&target_addr, 0, sizeof(target_addr));
-                            memcpy(&target_addr, &relay_info->target, relay_info->target_len);
-                            
-                            socklen_t copy_len = *addrlen < relay_info->target_len ? *addrlen : relay_info->target_len;
-                            memcpy(src_addr, &target_addr, copy_len);
-                            *addrlen = copy_len;
-                        }
-                        
-                        free(udp_buffer);
-                        return copy_len;
-                    }
-                    
-                    free(udp_buffer);
-                    errno = EINVAL;
-                    return -1;
-                }
-                
-                // Dump first few bytes for debugging
-                PDEBUG("UDP packet header bytes: ");
-                for (int i = 0; i < (recv_len < 16 ? recv_len : 16); i++) {
-                    PDEBUG("%02x ", (unsigned char)udp_buffer[i]);
-                }
-                PDEBUG("\n");
-                
-                // Analizziamo l'header SOCKS5 UDP
-                unsigned char atyp = udp_buffer[3]; // ATYP
-                size_t header_size = 0;
-                
-                // Calcoliamo la dimensione dell'header in base al tipo di indirizzo
-                if (atyp == 1) { // IPv4
-                    // 2 (RSV) + 1 (FRAG) + 1 (ATYP) + 4 (IPv4) + 2 (PORT) = 10 bytes
-                    header_size = 10;
-                    PDEBUG("UDP response header: IPv4 address type\n");
-                    
-                    // Estrai e stampa l'indirizzo IPv4 per debug
-                    if (recv_len >= 10) {
-                        struct in_addr addr;
-                        memcpy(&addr.s_addr, udp_buffer + 4, 4);
-                        uint16_t port;
-                        memcpy(&port, udp_buffer + 8, 2);
-                        PDEBUG("UDP response from IPv4: %s:%d\n", inet_ntoa(addr), ntohs(port));
-                    }
-                } else if (atyp == 4) { // IPv6
-                    // 2 (RSV) + 1 (FRAG) + 1 (ATYP) + 16 (IPv6) + 2 (PORT) = 22 bytes
-                    header_size = 22;
-                    PDEBUG("UDP response header: IPv6 address type\n");
-                    
-                    // Estrai e stampa l'indirizzo IPv6 per debug
-                    if (recv_len >= 22) {
-                        struct in6_addr addr;
-                        memcpy(&addr, udp_buffer + 4, 16);
-                        uint16_t port;
-                        memcpy(&port, udp_buffer + 20, 2);
-                        char ip6_str[INET6_ADDRSTRLEN];
-                        inet_ntop(AF_INET6, &addr, ip6_str, sizeof(ip6_str));
-                        PDEBUG("UDP response from IPv6: [%s]:%d\n", ip6_str, ntohs(port));
-                    }
-                } else if (atyp == 3) { // Domain name
-                    // 2 (RSV) + 1 (FRAG) + 1 (ATYP) + 1 (DOMLEN) + X (Domain) + 2 (PORT)
-                    header_size = 5 + udp_buffer[4] + 2;
-                    PDEBUG("UDP response header: Domain name address type (len=%d)\n", udp_buffer[4]);
-                } else {
-                    PDEBUG("Invalid UDP response header: unknown address type %d\n", atyp);
-                    free(udp_buffer);
-                    errno = EINVAL;
-                    return -1;
-                }
-                
-                // Controlliamo se il datagramma è abbastanza grande da contenere l'header completo
-                if (recv_len < header_size) {
-                    free(udp_buffer);
-                    errno = EINVAL;
-                    return -1;
-                }
-                
-                // Calcoliamo la lunghezza dei dati effettivi (senza header)
-                ssize_t data_len = recv_len - header_size;
-                
-                // Copiamo i dati nel buffer fornito dall'utente
-                if (data_len > 0) {
-                    size_t copy_len = (data_len <= len) ? data_len : len;
-                    memcpy(buf, udp_buffer + header_size, copy_len);
-                }
-                
-                // Se richiesto, impostiamo l'indirizzo e la lunghezza dell'indirizzo del mittente
-                if (src_addr && addrlen) {
-                    // MODIFICATO: L'errore "Destination address required" è causato dal fatto che 
-                    // stiamo restituendo l'indirizzo target originale, ma alcuni client UDP 
-                    // potrebbero aspettarsi l'indirizzo effettivo del mittente
-                    
-                    // Invece di utilizzare target (che è l'indirizzo a cui inviamo),
-                    // utilizziamo l'indirizzo del target originale per compatibilità con ncat
-                    
-                    // In questo caso, potremmo dover usare l'indirizzo originale del target
-                    // perché alcuni client come ncat si aspettano di ricevere lo stesso indirizzo
-                    // a cui hanno inviato inizialmente
-                    
-                    // Usa l'indirizzo target originale dalla struttura relay_info
-                    struct sockaddr_storage target_addr;
-                    memset(&target_addr, 0, sizeof(target_addr));
-                    memcpy(&target_addr, &relay_info->target, relay_info->target_len);
-                    
-                    char ip_str[INET6_ADDRSTRLEN];
-                    uint16_t port;
-                    
-                    if (target_addr.ss_family == AF_INET) {
-                        struct sockaddr_in *sin = (struct sockaddr_in*)&target_addr;
-                        inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str));
-                        port = ntohs(sin->sin_port);
-                    } else if (target_addr.ss_family == AF_INET6) {
-                        struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)&target_addr;
-                        inet_ntop(AF_INET6, &sin6->sin6_addr, ip_str, sizeof(ip_str));
-                        port = ntohs(sin6->sin6_port);
-                    } else {
-                        PDEBUG("Unknown address family %d in target address\n", target_addr.ss_family);
-                        free(udp_buffer);
-                        errno = EAFNOSUPPORT;
-                        return -1;
-                    }
-                    
-                    // Debug dell'indirizzo che stiamo per restituire
-                    PDEBUG("Setting src_addr to original target address %s:%d (family=%d)\n", 
-                           ip_str, port, target_addr.ss_family);
-                    
-                    // Copiamo l'indirizzo del target nel src_addr
-                    socklen_t copy_len = *addrlen < relay_info->target_len ? *addrlen : relay_info->target_len;
-                    memcpy(src_addr, &target_addr, copy_len);
-                    *addrlen = copy_len;
-                    
-                    // Debug dopo la copia
-                    PDEBUG("Set src_addr to %s:%d (family=%d)\n", ip_str, port, target_addr.ss_family);
-                }
-                
-                free(udp_buffer);
-                return data_len; // Restituiamo la lunghezza dei dati effettivi
-            }
+        if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) != 0 ||
+            socktype != SOCK_DGRAM) {
+            return true_recvfrom(sockfd, buf, len, flags, src_addr, addrlen);
         }
-        
-        // Se non è un socket UDP o non ha un'associazione UDP, usiamo il comportamento predefinito
-        return true_recvfrom(sockfd, buf, len, flags, src_addr, addrlen);
+
+        udp_relay_data relay;
+        if (!get_udp_relay_info_copy(sockfd, &relay) || relay.client_sock != sockfd)
+            return true_recvfrom(sockfd, buf, len, flags, src_addr, addrlen);
+
+        if (len > (size_t)-1 - UDP_SOCKS5_MAX_HEADER) {
+            errno = ENOMEM;
+            return -1;
+        }
+        size_t wire_len = len + UDP_SOCKS5_MAX_HEADER;
+        unsigned char *udp_buffer = malloc(wire_len);
+        if (!udp_buffer) {
+            errno = ENOMEM;
+            return -1;
+        }
+
+        int sock_flags = fcntl(sockfd, F_GETFL, 0);
+        fcntl(sockfd, F_SETFL, sock_flags | O_NONBLOCK);
+
+        struct pollfd pfd;
+        pfd.fd = sockfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        struct timespec start_ts, now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &start_ts);
+        ssize_t recv_len = -1;
+
+        // On non-blocking sockets (or MSG_DONTWAIT) we cannot poll: the app
+        // expects an immediate EAGAIN, not a 10s wait.
+        if ((flags & MSG_DONTWAIT) || (sock_flags & O_NONBLOCK)) {
+                // Single attempt: the socket is already O_NONBLOCK, so
+                // true_recvfrom returns right away (EAGAIN if nothing queued).
+                recv_len = true_recvfrom(sockfd, udp_buffer, wire_len, 0, NULL, NULL);
+        } else for (;;) {
+            clock_gettime(CLOCK_MONOTONIC, &now_ts);
+            long elapsed_ms = (now_ts.tv_sec - start_ts.tv_sec) * 1000 +
+                              (now_ts.tv_nsec - start_ts.tv_nsec) / 1000000;
+            int remain_ms = 10000 - (int)elapsed_ms;
+            if (remain_ms <= 0) {
+                errno = ETIMEDOUT;
+                break;
+            }
+
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, remain_ms);
+            if (pr == 0) {
+                errno = ETIMEDOUT;
+                break;
+            }
+            if (pr < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            if (!(pfd.revents & POLLIN)) {
+                if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+                    errno = ECONNRESET;
+                else
+                    errno = EIO;
+                break;
+            }
+
+            recv_len = true_recvfrom(sockfd, udp_buffer, wire_len, 0, NULL, NULL);
+            if (recv_len >= 0)
+                break;
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            break;
+        }
+
+        fcntl(sockfd, F_SETFL, sock_flags);
+
+        if (recv_len < 0) {
+            free(udp_buffer);
+            return -1;
+        }
+
+        // Minimum SOCKS5 UDP header: RSV(2)+FRAG(1)+ATYP(1).
+        if (recv_len < 4) {
+            free(udp_buffer);
+            errno = EINVAL;
+            return -1;
+        }
+        if (udp_buffer[2] != 0) {
+            // FRAG != 0: SOCKS5 does not support UDP fragmentation.
+            free(udp_buffer);
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+
+        unsigned char atyp = udp_buffer[3];
+        size_t header_size;
+        if (atyp == 1) {
+            header_size = 10;
+        } else if (atyp == 4) {
+            header_size = 22;
+        } else if (atyp == 3) {
+            if (recv_len < 5) {
+                free(udp_buffer);
+                errno = EINVAL;
+                return -1;
+            }
+            header_size = 7 + udp_buffer[4];
+        } else {
+            free(udp_buffer);
+            errno = EINVAL;
+            return -1;
+        }
+
+        if (recv_len < (ssize_t)header_size) {
+            free(udp_buffer);
+            errno = EINVAL;
+            return -1;
+        }
+
+        ssize_t data_len = recv_len - (ssize_t)header_size;
+        size_t copy_len = data_len > 0 ? ((size_t)data_len <= len ? (size_t)data_len : len) : 0;
+        if (copy_len)
+            memcpy(buf, udp_buffer + header_size, copy_len);
+
+        if (src_addr && addrlen) {
+                /* The app socket may be AF_INET6 (e.g. aioquic dual-stack):
+                 * a sockaddr_in (16 bytes) is invalid there and produces a
+                 * "::" peer address, making the client "migrate" into the
+                 * void. Always normalize to the socket's family: IPv4 becomes
+                 * ::ffff:a.b.c.d. */
+                int sock_domain = AF_INET;
+                socklen_t dlen = sizeof(sock_domain);
+                getsockopt(sockfd, SOL_SOCKET, SO_DOMAIN, &sock_domain, &dlen);
+
+                // "Effective" address from the SOCKS5 header or, for
+                // ATYP=domain, from the saved target (proxy_dns fake-IP).
+                struct sockaddr_storage eff;
+                socklen_t eff_len = 0;
+                memset(&eff, 0, sizeof(eff));
+
+                if (atyp == 1 && header_size >= 10) {
+                        struct sockaddr_in *sin = (struct sockaddr_in *)&eff;
+                        sin->sin_family = AF_INET;
+                        memcpy(&sin->sin_addr.s_addr, udp_buffer + 4, 4);
+                        memcpy(&sin->sin_port, udp_buffer + 8, 2);
+                        eff_len = sizeof(*sin);
+                } else if (atyp == 4 && header_size >= 22) {
+                        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&eff;
+                        sin6->sin6_family = AF_INET6;
+                        memcpy(&sin6->sin6_addr, udp_buffer + 4, 16);
+                        memcpy(&sin6->sin6_port, udp_buffer + 20, 2);
+                        eff_len = sizeof(*sin6);
+                } else if (relay.target_len > 0 &&
+                           relay.target_len <= (socklen_t)sizeof(struct sockaddr_storage)) {
+                        memcpy(&eff, &relay.target, relay.target_len);
+                        eff_len = relay.target_len;
+                }
+
+                if (eff_len == 0) {
+                        *addrlen = 0;
+                } else if (sock_domain == AF_INET6) {
+                        struct sockaddr_in6 out;
+                        memset(&out, 0, sizeof(out));
+                        out.sin6_family = AF_INET6;
+                        if (((struct sockaddr *)&eff)->sa_family == AF_INET) {
+                                const struct sockaddr_in *sin = (const struct sockaddr_in *)&eff;
+                                out.sin6_port = sin->sin_port;
+                                memcpy(&out.sin6_addr.s6_addr[12], &sin->sin_addr, 4);
+                                out.sin6_addr.s6_addr[10] = 0xff;
+                                out.sin6_addr.s6_addr[11] = 0xff;
+                        } else {
+                                const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&eff;
+                                out.sin6_port = sin6->sin6_port;
+                                memcpy(&out.sin6_addr, &sin6->sin6_addr, 16);
+                        }
+                        if (*addrlen >= (socklen_t)sizeof(out)) {
+                                memcpy(src_addr, &out, sizeof(out));
+                                *addrlen = sizeof(out);
+                        } else {
+                                *addrlen = 0;
+                        }
+                } else {
+                        // AF_INET socket: only IPv4 is representable.
+                        if (((struct sockaddr *)&eff)->sa_family == AF_INET &&
+                            eff_len <= *addrlen) {
+                                memcpy(src_addr, &eff, eff_len);
+                                *addrlen = eff_len;
+                        } else {
+                                *addrlen = 0;
+                        }
+                }
+        }
+
+        free(udp_buffer);
+        return data_len;
 }
 
 // Intercettazione ioctl per supporto nmap e strumenti avanzati
@@ -1973,9 +1607,9 @@ int ioctl(int fd, unsigned long request, ...) {
         
         PDEBUG("ioctl() intercettata fd=%d, request=0x%lx\n", fd, request);
         
-        // In modalità UDP, permetti TUTTE le richieste ioctl per evitare problemi di routing
-        if (proxychains_force_udp_mode) {
-                PDEBUG("Modalità UDP: permetto tutte le richieste ioctl (0x%lx)\n", request);
+        // In nmap compat mode, allow ALL ioctl requests to avoid routing issues
+        if (proxychains_nmap_compat_mode) {
+                PDEBUG("nmap compat: permetto tutte le richieste ioctl (0x%lx)\n", request);
                 return true_ioctl(fd, request, argp);
         }
         
@@ -2005,9 +1639,9 @@ int getifaddrs(struct ifaddrs **ifap) {
         INIT();
         PDEBUG("getifaddrs() intercettata\n");
         
-        // In modalità UDP, permetti il normale comportamento per evitare problemi di routing
-        if (proxychains_force_udp_mode) {
-                PDEBUG("Modalità UDP: permetto getifaddrs normale per routing\n");
+        // In nmap compat mode, allow normal behavior to avoid routing issues
+        if (proxychains_nmap_compat_mode) {
+                PDEBUG("nmap compat: permetto getifaddrs normale per routing\n");
                 return true_getifaddrs(ifap);
         }
         
@@ -2054,13 +1688,17 @@ void freeifaddrs(struct ifaddrs *ifa) {
         true_freeifaddrs(ifa);
 }
 
-// Intercettazione recv per socket che potrebbero essere usati da nmap
+// recv() interception for UDP sockets using the SOCKS5 relay
 ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
         INIT();
         PDEBUG("recv() intercettata sockfd=%d\n", sockfd);
         
-        // Per socket UDP con associazioni, redirigi a recvfrom
-        if (find_udp_relay_info(sockfd) != -1) {
+        int socktype;
+        socklen_t optlen = sizeof(socktype);
+        udp_relay_data relay;
+        if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) == 0 &&
+            socktype == SOCK_DGRAM &&
+            get_udp_relay_info_copy(sockfd, &relay) && relay.client_sock == sockfd) {
                 PDEBUG("recv() su socket UDP con relay, redirigo a recvfrom\n");
                 return recvfrom(sockfd, buf, len, flags, NULL, NULL);
         }
@@ -2068,18 +1706,54 @@ ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
         return true_recv(sockfd, buf, len, flags);
 }
 
-// Intercettazione read per file descriptor di rete
+// read() interception for UDP sockets using the SOCKS5 relay
 ssize_t read(int fd, void *buf, size_t count) {
         INIT();
         PDEBUG("read() intercettata fd=%d\n", fd);
         
-        // Controlla se è un socket UDP con relay
-        if (find_udp_relay_info(fd) != -1) {
-                PDEBUG("read() su socket UDP con relay, redirigo a recv\n");
-                return recv(fd, buf, count, 0);
+        int socktype;
+        socklen_t optlen = sizeof(socktype);
+        udp_relay_data relay;
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) == 0 &&
+            socktype == SOCK_DGRAM &&
+            get_udp_relay_info_copy(fd, &relay) && relay.client_sock == fd) {
+                PDEBUG("read() su socket UDP con relay, redirigo a recvfrom\n");
+                return recvfrom(fd, buf, count, 0, NULL, NULL);
         }
         
         return true_read(fd, buf, count);
+}
+
+// Concatenate msg_iov into a single datagram and send it via sendto(NULL),
+// so sendmsg() on UDP keeps single-datagram semantics.
+static ssize_t udp_sendmsg_via_sendto(int sockfd, const struct msghdr *msg, int flags) {
+        if (!msg || !msg->msg_iov || msg->msg_iovlen == 0)
+                return 0;
+
+        size_t total = 0;
+        for (size_t i = 0; i < msg->msg_iovlen; i++) {
+                if (msg->msg_iov[i].iov_len > (size_t)-1 - total) {
+                        errno = ENOMEM;
+                        return -1;
+                }
+                total += msg->msg_iov[i].iov_len;
+        }
+        if (total == 0)
+                return 0;
+
+        unsigned char *buf = malloc(total);
+        if (!buf) {
+                errno = ENOMEM;
+                return -1;
+        }
+        size_t off = 0;
+        for (size_t i = 0; i < msg->msg_iovlen; i++) {
+                memcpy(buf + off, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len);
+                off += msg->msg_iov[i].iov_len;
+        }
+        ssize_t ret = sendto(sockfd, buf, total, flags, NULL, 0);
+        free(buf);
+        return ret;
 }
 
 // Intercettazione sendmsg per raw sockets usati da nmap UDP
@@ -2088,7 +1762,7 @@ ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
         PDEBUG("sendmsg() intercettata sockfd=%d, flags=0x%x\n", sockfd, flags);
         
         // LOGGING DETTAGLIATO per nmap UDP
-        if (proxychains_force_udp_mode) {
+        if (proxychains_nmap_compat_mode) {
                 PDEBUG("*** SENDMSG DETTAGLI: sockfd=%d, msg=%p, flags=0x%x ***\n", sockfd, msg, flags);
                 if (msg) {
                         PDEBUG("*** MSG: name=%p, namelen=%u, iov=%p, iovlen=%zu ***\n", 
@@ -2118,7 +1792,7 @@ ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
         }
         
         // DISABILITATO - VECCHIO PERCORSO RIMOSSO PER FORZARE ANALISI COMPLETA
-        if (0 && sockfd == netlink_socket_fd && proxychains_force_udp_mode) {
+        if (0 && sockfd == netlink_socket_fd && proxychains_nmap_compat_mode) {
                 PDEBUG("sendmsg() su socket netlink - permetto per routing nmap\n");
                 return true_sendmsg(sockfd, msg, flags);
         }
@@ -2189,63 +1863,41 @@ ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
         int socktype;
         optlen = sizeof(socktype);
         if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) == 0) {
-                // Gestisci socket UDP non connessi (come snmpwalk)
-                if (socktype == SOCK_DGRAM && proxychains_force_udp_mode && msg && msg->msg_name) {
-                        struct sockaddr *dest_addr = (struct sockaddr *)msg->msg_name;
-                        if (dest_addr->sa_family == AF_INET || dest_addr->sa_family == AF_INET6) {
-                                char ip_str[INET6_ADDRSTRLEN];
-                                uint16_t port;
-                                
-                                if (dest_addr->sa_family == AF_INET) {
-                                        struct sockaddr_in *sin = (struct sockaddr_in *)dest_addr;
-                                        inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str));
-                                        port = ntohs(sin->sin_port);
-                                } else {
-                                        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)dest_addr;
-                                        inet_ntop(AF_INET6, &sin6->sin6_addr, ip_str, sizeof(ip_str));
-                                        port = ntohs(sin6->sin6_port);
+                // Handle UDP sockets (with or without msg_name). For proxied
+                // UDP we concatenate iov into one datagram and go through
+                // sendto(NULL).
+                if (socktype == SOCK_DGRAM && msg) {
+                        udp_relay_data relay;
+                        int have_relay = get_udp_relay_info_copy(sockfd, &relay) && relay.client_sock == sockfd;
+
+                        if (msg->msg_name) {
+                                struct sockaddr *dest_addr = (struct sockaddr *)msg->msg_name;
+                                if (dest_addr->sa_family == AF_INET || dest_addr->sa_family == AF_INET6) {
+                                        if (connect(sockfd, dest_addr, msg->msg_namelen) != 0)
+                                                return -1; // no direct-send fallback for remote UDP
+                                        have_relay = get_udp_relay_info_copy(sockfd, &relay) && relay.client_sock == sockfd;
                                 }
-                                
-                                PDEBUG("sendmsg() UDP socket non connesso - target: %s:%d (family=%d)\n", 
-                                       ip_str, port, dest_addr->sa_family);
-                                
-                                // Controlla se il socket ha già un relay UDP
-                                udp_relay_data *relay_info = get_udp_relay_info(sockfd);
-                                if (!relay_info) {
-                                        PDEBUG("Socket UDP senza relay - uso connect() per creare associazione\n");
-                                        
-                                        // Usa connect() per creare automaticamente l'associazione UDP
-                                        if (connect(sockfd, dest_addr, msg->msg_namelen) == 0) {
-                                                PDEBUG("UDP connect() riuscito - relay creato\n");
-                                                relay_info = get_udp_relay_info(sockfd);
-                                        } else {
-                                                PDEBUG("UDP connect() fallito: %s\n", strerror(errno));
-                                                errno = ENETUNREACH;
-                                                return -1;
-                                        }
-                                }
-                                
-                                // Se abbiamo un relay, usa sendto per inviare i dati
-                                if (relay_info) {
-                                        PDEBUG("Usando relay UDP esistente per sendmsg()\n");
-                                        ssize_t total_sent = 0;
-                                        
-                                        for (int i = 0; i < msg->msg_iovlen; i++) {
-                                                ssize_t sent = sendto(sockfd, msg->msg_iov[i].iov_base, 
-                                                                    msg->msg_iov[i].iov_len, flags,
-                                                                    dest_addr, msg->msg_namelen);
-                                                if (sent < 0) {
-                                                        return sent;
-                                                }
-                                                total_sent += sent;
-                                        }
-                                        return total_sent;
-                                }
+                        }
+
+                        if (have_relay)
+                                return udp_sendmsg_via_sendto(sockfd, msg, flags);
+
+                        // local/localnet target: the socket is connected, so
+                        // send without msg_name to avoid EISCONN.
+                        if (msg->msg_name) {
+                                struct sockaddr *da = (struct sockaddr *)msg->msg_name;
+                                if (da->sa_family != AF_INET && da->sa_family != AF_INET6)
+                                        return true_sendmsg(sockfd, msg, flags);
+                                struct msghdr local_msg = *msg;
+                                local_msg.msg_name = NULL;
+                                local_msg.msg_namelen = 0;
+                                return true_sendmsg(sockfd, &local_msg, flags);
                         }
                 }
                 
-                // Gestisci raw sockets (nmap)
-                if (socktype == SOCK_RAW && proxychains_force_udp_mode) {
+                
+                // Handle raw sockets only in nmap compat mode
+                if (socktype == SOCK_RAW && proxychains_nmap_compat_mode) {
                         PDEBUG("sendmsg() su raw socket - reindirizzo via proxy SOCKS5\n");
                         
                         // Per raw sockets in modalità UDP, intercetta e reindirizza tutto il traffico
@@ -2317,7 +1969,7 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
         PDEBUG("recvmsg() intercettata sockfd=%d, flags=0x%x\n", sockfd, flags);
         
         // LOGGING DETTAGLIATO per nmap UDP
-        if (proxychains_force_udp_mode) {
+        if (proxychains_nmap_compat_mode) {
                 PDEBUG("*** RECVMSG DETTAGLI: sockfd=%d, msg=%p, flags=0x%x ***\n", sockfd, msg, flags);
                 if (msg) {
                         PDEBUG("*** MSG BUFFER: name=%p, namelen=%u, iov=%p, iovlen=%zu ***\n", 
@@ -2329,7 +1981,7 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
         }
         
         // DISABILITATO - VECCHIO PERCORSO RIMOSSO 
-        if (0 && sockfd == netlink_socket_fd && proxychains_force_udp_mode) {
+        if (0 && sockfd == netlink_socket_fd && proxychains_nmap_compat_mode) {
                 PDEBUG("recvmsg() su socket netlink - forzo risposta RTM_NEWROUTE per nmap\n");
                 
                 ssize_t result = true_recvmsg(sockfd, msg, flags);
@@ -2389,7 +2041,7 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
                 return result;
         }
         
-        // Verifica se è un socket netlink controllando il dominio - FORZA SEMPRE RTM_NEWROUTE
+        // Check whether this is a netlink socket by looking at its domain
         int sockdomain;
         socklen_t optlen = sizeof(sockdomain);
         if (getsockopt(sockfd, SOL_SOCKET, SO_DOMAIN, &sockdomain, &optlen) == 0 && sockdomain == AF_NETLINK) {
@@ -2404,7 +2056,7 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
                         
                         // COSTRUISCI RISPOSTA RTM_NEWROUTE REALISTCA COME KERNEL LOCALE
                         // Accetta anche seq=0 che nmap può usare
-                        if (proxychains_force_udp_mode && nlh->nlmsg_type == NLMSG_ERROR) {
+                        if (proxychains_nmap_compat_mode && nlh->nlmsg_type == NLMSG_ERROR) {
                                 PDEBUG("*** CONSTRUCTING REALISTIC RTM_NEWROUTE FOR NMAP ***\n");
                                 
                                 // Costruisci risposta che corrisponde esattamente al formato kernel
@@ -2489,32 +2141,57 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
         optlen = sizeof(socktype);
         if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) == 0) {
                 // Gestisci socket UDP con relay SOCKS5
-                if (socktype == SOCK_DGRAM && proxychains_force_udp_mode) {
-                        PDEBUG("recvmsg() su socket UDP - controllo relay\n");
-                        
-                        // Controlla se questo socket ha un relay UDP
-                        udp_relay_data *relay_info = get_udp_relay_info(sockfd);
-                        if (relay_info) {
-                                PDEBUG("Socket UDP con relay - uso recvfrom() per leggere dal proxy\n");
-                                
-                                // Usa recvfrom() che gestisce correttamente i relay UDP
-                                if (msg && msg->msg_iov && msg->msg_iovlen > 0 && msg->msg_name) {
+                if (socktype == SOCK_DGRAM && msg && msg->msg_iov && msg->msg_iovlen > 0) {
+                        udp_relay_data relay;
+                        if (get_udp_relay_info_copy(sockfd, &relay) && relay.client_sock == sockfd) {
+                                if (msg->msg_iovlen == 1) {
                                         socklen_t addr_len = msg->msg_namelen;
-                                        ssize_t result = recvfrom(sockfd, msg->msg_iov[0].iov_base, 
+                                        ssize_t result = recvfrom(sockfd, msg->msg_iov[0].iov_base,
                                                                 msg->msg_iov[0].iov_len, flags,
                                                                 (struct sockaddr*)msg->msg_name, &addr_len);
-                                        
-                                        if (result > 0) {
+                                        if (result >= 0 && msg->msg_name)
                                                 msg->msg_namelen = addr_len;
-                                                PDEBUG("recvmsg() UDP: ricevuti %zd bytes tramite proxy\n", result);
-                                        }
                                         return result;
                                 }
+
+                                // A UDP datagram must be split across iov: first
+                                // receive into a single buffer, then distribute.
+                                size_t total = 0;
+                                for (size_t i = 0; i < msg->msg_iovlen; i++) {
+                                        if (msg->msg_iov[i].iov_len > (size_t)-1 - total) {
+                                                errno = ENOMEM;
+                                                return -1;
+                                        }
+                                        total += msg->msg_iov[i].iov_len;
+                                }
+                                unsigned char *buf = malloc(total ? total : 1);
+                                if (!buf) {
+                                        errno = ENOMEM;
+                                        return -1;
+                                }
+                                socklen_t addr_len = msg->msg_namelen;
+                                ssize_t result = recvfrom(sockfd, buf, total, flags,
+                                                        (struct sockaddr*)msg->msg_name, &addr_len);
+                                if (result > 0) {
+                                        size_t off = 0, remaining = (size_t)result;
+                                        for (size_t i = 0; i < msg->msg_iovlen && remaining > 0; i++) {
+                                                size_t chunk = msg->msg_iov[i].iov_len < remaining ?
+                                                        msg->msg_iov[i].iov_len : remaining;
+                                                memcpy(msg->msg_iov[i].iov_base, buf + off, chunk);
+                                                off += chunk;
+                                                remaining -= chunk;
+                                        }
+                                        if (msg->msg_name)
+                                                msg->msg_namelen = addr_len;
+                                }
+                                free(buf);
+                                return result;
                         }
                 }
                 
-                if (socktype == SOCK_RAW && proxychains_force_udp_mode) {
-                        PDEBUG("recvmsg() su raw socket in modalità UDP - simulo risposta open\n");
+                
+                if (socktype == SOCK_RAW && proxychains_nmap_compat_mode) {
+                        PDEBUG("recvmsg() su raw socket in nmap compat - simulo risposta open\n");
                         
                         // Per nmap UDP, simula sempre una porta aperta invece di timeout
                         // Questo permette a nmap di completare lo scan senza aspettare ICMP unreachable
@@ -2537,6 +2214,88 @@ ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
         
         return true_recvmsg(sockfd, msg, flags);
 }
+
+#ifdef __GLIBC__
+// sendmmsg(): send each mmsghdr as a separate datagram/stream write.
+// sendmsg() already routes UDP-via-relay and non-UDP sockets correctly,
+// so a sequence of sendmsg calls is semantically equivalent.
+int sendmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
+        INIT();
+        PFUNC();
+
+        if (!true_sendmmsg) {
+                errno = ENOSYS;
+                return -1;
+        }
+
+        int socktype;
+        socklen_t optlen = sizeof(socktype);
+        if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) != 0 ||
+            socktype != SOCK_DGRAM) {
+                return true_sendmmsg(sockfd, msgvec, vlen, flags);
+        }
+
+        unsigned int sent = 0;
+        for (unsigned int i = 0; i < vlen; i++) {
+                ssize_t r = sendmsg(sockfd, &msgvec[i].msg_hdr, flags);
+                if (r < 0)
+                        return sent ? (ssize_t)sent : -1;
+                sent++;
+        }
+        return sent ? (int)sent : -1;
+}
+
+// recvmmsg(): receive up to vlen datagrams. For UDP sockets with a SOCKS5
+// relay it delegates to recvmsg() (which routes to recvfrom and strips the
+// SOCKS5 header). The first message may block (like the syscall); later
+// ones use MSG_DONTWAIT to drain only what is already queued, unless
+// MSG_WAITFORONE requires waiting for every message.
+int recvmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
+             struct timespec *timeout) {
+        INIT();
+        PFUNC();
+
+        if (!true_recvmmsg) {
+                errno = ENOSYS;
+                return -1;
+        }
+
+        int socktype;
+        socklen_t optlen = sizeof(socktype);
+        if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &socktype, &optlen) != 0 ||
+            socktype != SOCK_DGRAM) {
+                return true_recvmmsg(sockfd, msgvec, vlen, flags, timeout);
+        }
+
+        udp_relay_data relay;
+        if (!get_udp_relay_info_copy(sockfd, &relay) || relay.client_sock != sockfd)
+                return true_recvmmsg(sockfd, msgvec, vlen, flags, timeout);
+
+        unsigned int received = 0;
+        for (unsigned int i = 0; i < vlen; i++) {
+                struct mmsghdr *m = &msgvec[i];
+                m->msg_len = 0;
+                if (!m->msg_hdr.msg_iov || m->msg_hdr.msg_iovlen == 0)
+                        break;
+
+                int mflags = flags;
+                if (i > 0 && !(flags & MSG_WAITFORONE))
+                        mflags |= MSG_DONTWAIT;
+
+                ssize_t r = recvmsg(sockfd, &m->msg_hdr, mflags);
+                if (r < 0) {
+                        if (received > 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                                break;
+                        if (received == 0)
+                                return -1;
+                        break;
+                }
+                m->msg_len = (unsigned int)r;
+                received++;
+        }
+        return (int)received;
+}
+#endif // __GLIBC__
 
 // Intercettazioni pcap rimosse - con privilegi root pcap può funzionare normalmente
 // nmap userà pcap per catturare risposte ICMP, che in ambiente proxy non funzioneranno
@@ -2602,7 +2361,7 @@ int pcap_setfilter(void* handle, void* program) {
 
 gid_t getgid(void) {
         INIT();
-        if (proxychains_force_udp_mode) {
+        if (proxychains_nmap_compat_mode) {
                 PDEBUG("getgid() intercettata: ritorno 0 (root) per modalità UDP\n");
                 return 0;  // Fingi di essere root
         }
@@ -2611,7 +2370,7 @@ gid_t getgid(void) {
 
 gid_t getegid(void) {
         INIT();
-        if (proxychains_force_udp_mode) {
+        if (proxychains_nmap_compat_mode) {
                 PDEBUG("getegid() intercettata: ritorno 0 (root) per modalità UDP\n");
                 return 0;  // Fingi di essere root
         }
@@ -2631,10 +2390,6 @@ int open(const char *pathname, int flags, ...) {
                 va_end(args);
         }
         
-        // In modalità UDP, permetti accesso normale ai file di routing
-        if (proxychains_force_udp_mode && pathname) {
-                PDEBUG("Modalità UDP: permetto accesso normale a %s\n", pathname);
-        }
         
         // Comportamento normale per altri file
         if (flags & O_CREAT) {
@@ -2685,6 +2440,10 @@ static void setup_hooks(void) {
         SETUP_SYM(read);
         SETUP_SYM(sendmsg);
         SETUP_SYM(recvmsg);
+#ifdef __GLIBC__
+        SETUP_SYM_OPTIONAL(sendmmsg);
+        SETUP_SYM_OPTIONAL(recvmmsg);
+#endif
         SETUP_SYM(getuid);
         SETUP_SYM(geteuid);
         SETUP_SYM(getgid);

@@ -24,10 +24,9 @@
 #include "common.h"
 
 static int usage(char **argv) {
-        printf("\nUsage:\t%s -q -f config_file --udp --debug -id proxy_id program_name [arguments]\n"
+        printf("\nUsage:\t%s -q -f config_file --debug -id proxy_id program_name [arguments]\n"
                "\t-q makes proxychains quiet - this overrides the config setting\n"
                "\t-f allows one to manually specify a configfile to use\n"
-               "\t--udp forces UDP mode for SOCKS proxies\n"
                "\t--debug enables detailed debug logging\n"
                "\t-id allows selection of a specific proxy by ID (1, 2, 3, etc.)\n"
                "\tfor example : proxando -id 2 telnet somehost.com\n" "More help in README file\n\n", argv[0]);
@@ -74,22 +73,15 @@ int main(int argc, char *argv[]) {
         char pbuf[256];
         int start_argv = 1;
         int quiet = 0;
-        int force_udp = 0;
         size_t i;
         const char *prefix = NULL;
 
         if(argc == 2 && !strcmp(argv[1], "--help"))
                 return usage(argv);
 
-        // Cerca le opzioni --udp e --debug in qualsiasi posizione
+        // Look for the --debug option in any position
         for(i = 1; i < argc; i++) {
-                if(!strcmp(argv[i], "--udp")) {
-                        force_udp = 1;
-                        // Sposta gli argomenti per rimuovere --udp dalla lista
-                        memmove(&argv[i], &argv[i+1], (argc - i) * sizeof(char*));
-                        argc--;
-                        i--; // Ricontrolla la stessa posizione dopo lo spostamento
-                } else if(!strcmp(argv[i], "--debug")) {
+                if(!strcmp(argv[i], "--debug")) {
                         setenv(PROXYCHAINS_DEBUG_MODE_ENV_VAR, "1", 1);
                         // Sposta gli argomenti per rimuovere --debug dalla lista
                         memmove(&argv[i], &argv[i+1], (argc - i) * sizeof(char*));
@@ -143,13 +135,6 @@ int main(int argc, char *argv[]) {
 
         if(quiet)
                 setenv(PROXYCHAINS_QUIET_MODE_ENV_VAR, "1", 1);
-        
-        /* Se attivata l'opzione --udp, imposta la variabile d'ambiente per forzare il routing UDP */
-        if(force_udp) {
-                if(!quiet)
-                        fprintf(stderr, LOG_PREFIX "UDP mode forced\n");
-                setenv("PROXYCHAINS_FORCE_UDP", "1", 1);
-        }
 
 
         // search DLL
